@@ -371,6 +371,22 @@ function buildMarkCommittedExpression(names) {
   return `(globalThis.__codexInternalMarkCommittedBindings(${serializedNames}), undefined)`;
 }
 
+function buildMarkedIdentifierExpression(name) {
+  return `(globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(name)}), ${name})`;
+}
+
+function tryReadBindingValue(module, bindingName) {
+  if (!module) {
+    return { ok: false, value: undefined };
+  }
+
+  try {
+    return { ok: true, value: module.namespace[bindingName] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
 function instrumentVariableDeclarationSource(code, declaration, occupiedNames) {
   if (!declaration.declarations?.length) {
     return code.slice(declaration.start, declaration.end);
@@ -409,6 +425,461 @@ function instrumentLoopBody(code, body, names, guardName) {
   return `{ ${marker} ${bodyCode} }`;
 }
 
+function applyReplacements(code, replacements) {
+  let instrumentedCode = code;
+
+  for (const replacement of replacements.sort((a, b) => b.start - a.start)) {
+    instrumentedCode =
+      instrumentedCode.slice(0, replacement.start) +
+      replacement.text +
+      instrumentedCode.slice(replacement.end);
+  }
+
+  return instrumentedCode;
+}
+
+function collectHoistedFunctionDeclarationStarts(ast) {
+  const functionDeclarationStarts = new Map();
+
+  for (const stmt of ast.body ?? []) {
+    if (stmt.type === "FunctionDeclaration" && stmt.id) {
+      functionDeclarationStarts.set(stmt.id.name, stmt.start);
+    }
+  }
+
+  return functionDeclarationStarts;
+}
+
+function collectHoistedFunctionReferenceReplacements(code, ast) {
+  const functionDeclarationStarts = collectHoistedFunctionDeclarationStarts(ast);
+  if (functionDeclarationStarts.size === 0) {
+    return [];
+  }
+
+  const replacements = [];
+  const replacementKeys = new Set();
+
+  const addReplacement = (start, end, text) => {
+    const key = `${start}:${end}`;
+    if (!replacementKeys.has(key)) {
+      replacementKeys.add(key);
+      replacements.push({ start, end, text });
+    }
+  };
+
+  const getFutureFunctionName = (identifier) => {
+    if (!identifier || identifier.type !== "Identifier") {
+      return null;
+    }
+
+    const declarationStart = functionDeclarationStarts.get(identifier.name);
+    if (
+      declarationStart === undefined ||
+      identifier.start >= declarationStart
+    ) {
+      return null;
+    }
+
+    return identifier.name;
+  };
+
+  const instrumentUpdateExpression = (node, identifier) => {
+    const functionName = getFutureFunctionName(identifier);
+    if (!functionName) {
+      return false;
+    }
+
+    addReplacement(
+      node.start,
+      node.end,
+      `(globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(functionName)}), ${code.slice(
+        node.start,
+        node.end,
+      )})`,
+    );
+    return true;
+  };
+
+  const instrumentAssignmentExpression = (node, identifier) => {
+    const functionName = getFutureFunctionName(identifier);
+    if (!functionName) {
+      return false;
+    }
+
+    addReplacement(
+      node.start,
+      node.end,
+      `((${code.slice(node.start, node.end)}), globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(functionName)}), ${identifier.name})`,
+    );
+    return true;
+  };
+
+  const unwrapImmediatelyInvokedFunction = (node) => {
+    let current = node;
+    while (current?.type === "ParenthesizedExpression") {
+      current = current.expression;
+    }
+
+    return current?.type === "FunctionExpression" ||
+      current?.type === "ArrowFunctionExpression"
+      ? current
+      : null;
+  };
+
+  const hasDefinitelyProvidedArgument = (argumentIndex, args) => {
+    if (argumentIndex >= args.length) {
+      return false;
+    }
+
+    for (let index = 0; index <= argumentIndex; index++) {
+      if (args[index]?.type === "SpreadElement") {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  const patternMayUseDefault = (pattern) => {
+    if (!pattern) {
+      return false;
+    }
+
+    switch (pattern.type) {
+      case "AssignmentPattern":
+        return true;
+      case "ArrayPattern":
+        return pattern.elements?.some((element) => patternMayUseDefault(element));
+      case "ObjectPattern":
+        return pattern.properties?.some((property) => {
+          if (property.type === "Property") {
+            return patternMayUseDefault(property.value);
+          }
+
+          return patternMayUseDefault(property.argument);
+        });
+      case "RestElement":
+        return patternMayUseDefault(pattern.argument);
+      default:
+        return false;
+    }
+  };
+
+  const visitExecutedIifeParameter = (parameter, argumentIndex, args) => {
+    if (parameter?.type !== "AssignmentPattern") {
+      return;
+    }
+
+    if (!hasDefinitelyProvidedArgument(argumentIndex, args)) {
+      visitExpression(parameter.right);
+    }
+  };
+
+  const canDefinitelyExecuteIifeBody = (params, args) =>
+    params.every(
+      (parameter, index) =>
+        !patternMayUseDefault(parameter) ||
+        hasDefinitelyProvidedArgument(index, args),
+    );
+
+  const visitExecutedIife = (callee, args) => {
+    for (const [index, parameter] of callee.params.entries()) {
+      visitExecutedIifeParameter(parameter, index, args);
+    }
+
+    if (!canDefinitelyExecuteIifeBody(callee.params, args)) {
+      return;
+    }
+
+    if (callee.body.type === "BlockStatement") {
+      visitStatementList(callee.body.body);
+      return;
+    }
+
+    visitExpression(callee.body);
+  };
+
+  const visitClassBody = (body) => {
+    for (const member of body.body ?? []) {
+      if (member.type === "StaticBlock") {
+        visitStatementList(member.body);
+        continue;
+      }
+
+      if (member.computed) {
+        visitExpression(member.key);
+      }
+
+      if (
+        member.type === "PropertyDefinition" ||
+        member.type === "AccessorProperty"
+      ) {
+        if (member.static) {
+          visitExpression(member.value);
+        }
+      }
+    }
+  };
+
+  const visitExpression = (node) => {
+    if (!node) {
+      return;
+    }
+
+    switch (node.type) {
+      case "Identifier": {
+        const functionName = getFutureFunctionName(node);
+        if (functionName) {
+          addReplacement(
+            node.start,
+            node.end,
+            buildMarkedIdentifierExpression(functionName),
+          );
+        }
+        return;
+      }
+      case "Literal":
+      case "ThisExpression":
+      case "Super":
+      case "MetaProperty":
+      case "PrivateIdentifier":
+        return;
+      case "ArrayExpression":
+        for (const element of node.elements ?? []) {
+          if (element?.type === "SpreadElement") {
+            visitExpression(element.argument);
+          } else {
+            visitExpression(element);
+          }
+        }
+        return;
+      case "ObjectExpression":
+        for (const property of node.properties ?? []) {
+          if (property.type === "SpreadElement") {
+            visitExpression(property.argument);
+            continue;
+          }
+
+          if (property.shorthand && property.value?.type === "Identifier") {
+            const functionName = getFutureFunctionName(property.value);
+            if (functionName) {
+              addReplacement(
+                property.start,
+                property.end,
+                `${property.key.name}: ${buildMarkedIdentifierExpression(functionName)}`,
+              );
+              continue;
+            }
+          }
+
+          if (property.computed) {
+            visitExpression(property.key);
+          }
+          visitExpression(property.value);
+        }
+        return;
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+        return;
+      case "ClassExpression":
+        visitExpression(node.superClass);
+        visitClassBody(node.body);
+        return;
+      case "SequenceExpression":
+        for (const expression of node.expressions ?? []) {
+          visitExpression(expression);
+        }
+        return;
+      case "TemplateLiteral":
+        for (const expression of node.expressions ?? []) {
+          visitExpression(expression);
+        }
+        return;
+      case "TaggedTemplateExpression":
+        visitExpression(node.tag);
+        visitExpression(node.quasi);
+        return;
+      case "MemberExpression":
+        visitExpression(node.object);
+        if (node.computed) {
+          visitExpression(node.property);
+        }
+        return;
+      case "ChainExpression":
+        visitExpression(node.expression);
+        return;
+      case "CallExpression":
+      case "NewExpression":
+        visitExpression(node.callee);
+        for (const argument of node.arguments ?? []) {
+          if (argument.type === "SpreadElement") {
+            visitExpression(argument.argument);
+          } else {
+            visitExpression(argument);
+          }
+        }
+        {
+          const iife = unwrapImmediatelyInvokedFunction(node.callee);
+          if (iife) {
+            // Only treat directly invoked function expressions as executed.
+            // This covers IIFEs without broadly marking arbitrary nested
+            // callbacks, and it stays conservative around parameter defaults:
+            // if a default might run before the body, only the definitely
+            // executed initializer expressions are traversed.
+            visitExecutedIife(iife, node.arguments ?? []);
+          }
+        }
+        return;
+      case "ImportExpression":
+        visitExpression(node.source);
+        return;
+      case "AwaitExpression":
+      case "YieldExpression":
+      case "UnaryExpression":
+      case "SpreadElement":
+        visitExpression(node.argument);
+        return;
+      case "UpdateExpression":
+        if (
+          node.argument.type === "Identifier" &&
+          instrumentUpdateExpression(node, node.argument)
+        ) {
+          return;
+        }
+        visitExpression(node.argument);
+        return;
+      case "BinaryExpression":
+      case "LogicalExpression":
+        visitExpression(node.left);
+        visitExpression(node.right);
+        return;
+      case "ConditionalExpression":
+        visitExpression(node.test);
+        visitExpression(node.consequent);
+        visitExpression(node.alternate);
+        return;
+      case "AssignmentExpression":
+        if (
+          node.left.type === "Identifier" &&
+          instrumentAssignmentExpression(node, node.left)
+        ) {
+          return;
+        }
+        visitExpression(node.left);
+        visitExpression(node.right);
+        return;
+      case "AssignmentPattern":
+        return;
+      case "ParenthesizedExpression":
+        visitExpression(node.expression);
+        return;
+      default:
+        return;
+    }
+  };
+
+  const visitStatementList = (statements) => {
+    for (const statement of statements ?? []) {
+      visitStatement(statement);
+    }
+  };
+
+  const visitStatement = (node) => {
+    if (!node) {
+      return;
+    }
+
+    switch (node.type) {
+      case "BlockStatement":
+        visitStatementList(node.body);
+        return;
+      case "ExpressionStatement":
+        visitExpression(node.expression);
+        return;
+      case "VariableDeclaration":
+        for (const declaration of node.declarations ?? []) {
+          visitExpression(declaration.init);
+        }
+        return;
+      case "FunctionDeclaration":
+        return;
+      case "ClassDeclaration":
+        visitExpression(node.superClass);
+        visitClassBody(node.body);
+        return;
+      case "IfStatement":
+        visitExpression(node.test);
+        visitStatement(node.consequent);
+        visitStatement(node.alternate);
+        return;
+      case "LabeledStatement":
+        visitStatement(node.body);
+        return;
+      case "WithStatement":
+        visitExpression(node.object);
+        visitStatement(node.body);
+        return;
+      case "SwitchStatement":
+        visitExpression(node.discriminant);
+        for (const switchCase of node.cases ?? []) {
+          visitExpression(switchCase.test);
+          visitStatementList(switchCase.consequent);
+        }
+        return;
+      case "ReturnStatement":
+      case "ThrowStatement":
+        visitExpression(node.argument);
+        return;
+      case "TryStatement":
+        visitStatement(node.block);
+        visitStatement(node.handler?.body);
+        visitStatement(node.finalizer);
+        return;
+      case "WhileStatement":
+      case "DoWhileStatement":
+        visitExpression(node.test);
+        visitStatement(node.body);
+        return;
+      case "ForStatement":
+        if (node.init?.type === "VariableDeclaration") {
+          visitStatement(node.init);
+        } else {
+          visitExpression(node.init);
+        }
+        visitExpression(node.test);
+        visitExpression(node.update);
+        visitStatement(node.body);
+        return;
+      case "ForInStatement":
+      case "ForOfStatement":
+        if (node.left?.type !== "VariableDeclaration") {
+          visitExpression(node.left);
+        }
+        visitExpression(node.right);
+        visitStatement(node.body);
+        return;
+      case "ExportDefaultDeclaration":
+        if (node.declaration?.type?.endsWith("Declaration")) {
+          visitStatement(node.declaration);
+        } else {
+          visitExpression(node.declaration);
+        }
+        return;
+      case "ExportNamedDeclaration":
+        visitStatement(node.declaration);
+        return;
+      case "EmptyStatement":
+      case "DebuggerStatement":
+        return;
+      default:
+        return;
+    }
+  };
+
+  visitStatementList(ast.body);
+  return replacements;
+}
+
 function instrumentCurrentBindings(code, ast, currentBindings, priorBindings) {
   if (currentBindings.length === 0) {
     return code;
@@ -434,6 +905,9 @@ function instrumentCurrentBindings(code, ast, currentBindings, priorBindings) {
       replacements.push({
         start: stmt.start,
         end: stmt.end,
+        // Keep function source text stable for things like `foo.toString()`.
+        // Pre-declaration uses are tracked separately by instrumenting the
+        // top-level expressions that actually read the hoisted function value.
         text: `${code.slice(stmt.start, stmt.end)}\n;globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(stmt.id.name)});`,
       });
       continue;
@@ -500,15 +974,7 @@ function instrumentCurrentBindings(code, ast, currentBindings, priorBindings) {
     }
   }
 
-  let instrumentedCode = code;
-  for (const replacement of replacements.sort((a, b) => b.start - a.start)) {
-    instrumentedCode =
-      instrumentedCode.slice(0, replacement.start) +
-      replacement.text +
-      instrumentedCode.slice(replacement.end);
-  }
-
-  return instrumentedCode;
+  return applyReplacements(code, replacements);
 }
 
 async function buildModuleSource(code) {
@@ -521,10 +987,21 @@ async function buildModuleSource(code) {
     disableWebCompat: true,
   });
   const currentBindings = collectBindings(ast);
+  const referenceInstrumentedCode = applyReplacements(
+    code,
+    collectHoistedFunctionReferenceReplacements(code, ast),
+  );
+  const instrumentedAst = meriyah.parseModule(referenceInstrumentedCode, {
+    next: true,
+    module: true,
+    ranges: true,
+    loc: false,
+    disableWebCompat: true,
+  });
   const priorBindings = previousModule ? previousBindings : [];
   const instrumentedCode = instrumentCurrentBindings(
-    code,
-    ast,
+    referenceInstrumentedCode,
+    instrumentedAst,
     currentBindings,
     priorBindings,
   );
@@ -577,20 +1054,46 @@ function canReadCommittedBinding(module, binding) {
     return false;
   }
 
-  try {
-    void module.namespace[binding.name];
-    return true;
-  } catch {
+  return tryReadBindingValue(module, binding.name).ok;
+}
+
+function canInferCommittedFunctionBinding(
+  module,
+  binding,
+  committedCurrentBindings,
+) {
+  if (!module || binding.kind !== "function") {
     return false;
   }
+
+  const functionValue = tryReadBindingValue(module, binding.name);
+  if (!functionValue.ok) {
+    return false;
+  }
+
+  for (const committedBinding of committedCurrentBindings) {
+    const committedValue = tryReadBindingValue(module, committedBinding.name);
+    if (
+      committedValue.ok &&
+      Object.is(committedValue.value, functionValue.value)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 // Failed cells keep prior bindings. Hoisted `var` / `function` bindings commit
-// only when their execution marker ran so unreached declarations do not become
-// ghost bindings. Lexical bindings can additionally fall back to namespace
-// readability, which lets partially initialized destructuring patterns (for
-// example `const { a, b } = ...` where `b` throws) preserve names like `a`
-// whose initialization completed before the throw.
+// conservatively so unreached declarations do not become ghost bindings in
+// later cells. For `var`, that means pre-declaration `undefined` reads and
+// empty top-level `for...in` / `for...of` loops are intentionally not carried
+// forward after a failure. Lexical bindings can additionally fall back to
+// namespace readability, which lets partially initialized destructuring
+// patterns (for example `const { a, b } = ...` where `b` throws) preserve names
+// like `a` whose initialization completed before the throw. Functions also get
+// one extra conservative fallback: if another already-committed binding captured
+// the same function object before the throw, keep the function binding too.
 function collectCommittedBindings(
   module,
   priorBindings,
@@ -598,6 +1101,7 @@ function collectCommittedBindings(
   committedCurrentBindingNames,
 ) {
   const mergedBindings = new Map();
+  const committedCurrentBindings = [];
 
   for (const binding of priorBindings) {
     mergedBindings.set(binding.name, binding.kind);
@@ -609,6 +1113,21 @@ function collectCommittedBindings(
       canReadCommittedBinding(module, binding)
     ) {
       mergedBindings.set(binding.name, binding.kind);
+      committedCurrentBindings.push(binding);
+    }
+  }
+
+  for (const binding of currentBindings) {
+    if (
+      !mergedBindings.has(binding.name) &&
+      canInferCommittedFunctionBinding(
+        module,
+        binding,
+        committedCurrentBindings,
+      )
+    ) {
+      mergedBindings.set(binding.name, binding.kind);
+      committedCurrentBindings.push(binding);
     }
   }
 

@@ -57,6 +57,7 @@ For `CODEX_JS_REPL_NODE_MODULE_DIRS` and `js_repl_node_module_dirs`, module reso
   - `// codex-js-repl: timeout_ms=15000`
 - Top-level bindings persist across calls.
 - If a cell throws, bindings whose values were initialized remain available in later calls, while uninitialized bindings are not committed.
+- Failed-cell persistence stays conservative for hoisted `var` bindings: pre-declaration `undefined` reads and empty top-level `for...in` / `for...of` loop vars are not carried forward.
 - Top-level static import declarations (for example `import x from "pkg"`) are currently unsupported; use dynamic imports with `await import("pkg")`.
 - Use `js_repl_reset` to clear the kernel state.
 
