@@ -56,6 +56,7 @@ For `CODEX_JS_REPL_NODE_MODULE_DIRS` and `js_repl_node_module_dirs`, module reso
 - Optional first-line pragma:
   - `// codex-js-repl: timeout_ms=15000`
 - Top-level bindings persist across calls.
+- If a cell throws, bindings whose values were initialized remain available in later calls, while uninitialized bindings are not committed.
 - Top-level static import declarations (for example `import x from "pkg"`) are currently unsupported; use dynamic imports with `await import("pkg")`.
 - Use `js_repl_reset` to clear the kernel state.
 

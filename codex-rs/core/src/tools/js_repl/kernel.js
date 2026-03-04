@@ -76,7 +76,7 @@ context.btoa = (data) => Buffer.from(data, "binary").toString("base64");
 
 // REPL state model:
 // - Every exec is compiled as a fresh ESM "cell".
-// - `previousModule` is the most recently evaluated module namespace.
+// - `previousModule` is the most recently committed module namespace.
 // - `previousBindings` tracks which top-level names should be carried forward.
 // Each new cell imports a synthetic view of the previous namespace and
 // redeclares those names so user variables behave like a persistent REPL.
@@ -393,6 +393,25 @@ async function buildModuleSource(code) {
     kind,
   }));
   return { source: `${prelude}${code}${exportStmt}`, nextBindings };
+}
+
+// A failed ESM cell may still have exports for bindings whose initializers ran
+// before the throw. Probe each export through the module namespace and carry
+// forward only the names that are actually readable so later cells see the
+// successfully initialized subset without reviving uninitialized bindings.
+function collectCommittedBindings(module, nextBindings) {
+  if (!module) {
+    return [];
+  }
+
+  return nextBindings.filter((binding) => {
+    try {
+      void module.namespace[binding.name];
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function send(message) {
@@ -807,16 +826,22 @@ async function handleExec(message) {
     };
   };
 
+  let module = null;
+  /** @type {Binding[]} */
+  let nextBindings = [];
+
   try {
     const code = typeof message.code === "string" ? message.code : "";
-    const { source, nextBindings } = await buildModuleSource(code);
+    const builtSource = await buildModuleSource(code);
+    const source = builtSource.source;
+    nextBindings = builtSource.nextBindings;
     let output = "";
 
     context.codex = { tmpDir, tool, emitImage };
     context.tmpDir = tmpDir;
 
     await withCapturedConsole(context, async (logs) => {
-      const module = new SourceTextModule(source, {
+      module = new SourceTextModule(source, {
         context,
         identifier: `cell-${cellCounter++}.mjs`,
         initializeImportMeta(meta, mod) {
@@ -861,10 +886,11 @@ async function handleExec(message) {
           throw firstUnhandledBackgroundError.error;
         }
       }
-      previousModule = module;
-      previousBindings = nextBindings;
       output = logs.join("\n");
     });
+
+    previousModule = module;
+    previousBindings = collectCommittedBindings(module, nextBindings);
 
     send({
       type: "exec_result",
@@ -874,6 +900,11 @@ async function handleExec(message) {
       error: null,
     });
   } catch (error) {
+    const committedBindings = collectCommittedBindings(module, nextBindings);
+    if (module && committedBindings.length > 0) {
+      previousModule = module;
+      previousBindings = committedBindings;
+    }
     send({
       type: "exec_result",
       id: message.id,

@@ -165,7 +165,7 @@ async fn js_repl_is_not_advertised_when_startup_node_is_incompatible() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn js_repl_persists_top_level_bindings_and_supports_tla() -> Result<()> {
+async fn js_repl_persists_top_level_destructured_bindings_and_supports_tla() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
@@ -184,7 +184,7 @@ async fn js_repl_persists_top_level_bindings_and_supports_tla() -> Result<()> {
             ev_custom_tool_call(
                 "call-1",
                 "js_repl",
-                "let x = await Promise.resolve(41); console.log(x);",
+                "const { context: liveContext, session } = await Promise.resolve({ context: 41, session: 1 }); console.log(liveContext + session);",
             ),
             ev_completed("resp-1"),
         ]),
@@ -194,7 +194,7 @@ async fn js_repl_persists_top_level_bindings_and_supports_tla() -> Result<()> {
         &server,
         sse(vec![
             ev_response_created("resp-2"),
-            ev_custom_tool_call("call-2", "js_repl", "console.log(x + 1);"),
+            ev_custom_tool_call("call-2", "js_repl", "console.log(liveContext + session);"),
             ev_completed("resp-2"),
         ]),
     )
@@ -217,7 +217,7 @@ async fn js_repl_persists_top_level_bindings_and_supports_tla() -> Result<()> {
         Some(false),
         "first js_repl call failed unexpectedly: {first_output}"
     );
-    assert!(first_output.contains("41"));
+    assert!(first_output.contains("42"));
 
     let req3 = third_mock.single_request();
     let (second_output, second_success) = custom_tool_output_text_and_success(&req3, "call-2");
@@ -227,6 +227,95 @@ async fn js_repl_persists_top_level_bindings_and_supports_tla() -> Result<()> {
         "second js_repl call failed unexpectedly: {second_output}"
     );
     assert!(second_output.contains("42"));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_commit_initialized_bindings_only() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::JsRepl)
+            .expect("test config should allow feature update");
+    });
+    let test = builder.build(&server).await?;
+
+    responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_custom_tool_call("call-1", "js_repl", "const base = 40; console.log(base);"),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let second_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-2"),
+            ev_custom_tool_call(
+                "call-2",
+                "js_repl",
+                "const { session } = await Promise.resolve({ session: 2 }); throw new Error(\"boom\"); const late = 99;",
+            ),
+            ev_completed("resp-2"),
+        ]),
+    )
+    .await;
+    let third_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-3"),
+            ev_custom_tool_call(
+                "call-3",
+                "js_repl",
+                "console.log(base + session, typeof late);",
+            ),
+            ev_completed("resp-3"),
+        ]),
+    )
+    .await;
+    let fourth_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("msg-1", "done"),
+            ev_completed("resp-4"),
+        ]),
+    )
+    .await;
+
+    test.submit_turn("run js_repl across a failed cell").await?;
+
+    let req2 = second_mock.single_request();
+    let (first_output, first_success) = custom_tool_output_text_and_success(&req2, "call-1");
+    assert_ne!(
+        first_success,
+        Some(false),
+        "first js_repl call failed unexpectedly: {first_output}"
+    );
+    assert!(first_output.contains("40"));
+
+    let req3 = third_mock.single_request();
+    let (failed_output, failed_success) = custom_tool_output_text_and_success(&req3, "call-2");
+    assert_ne!(
+        failed_success,
+        Some(true),
+        "second js_repl call should fail: {failed_output}"
+    );
+    assert!(failed_output.contains("boom"));
+
+    let req4 = fourth_mock.single_request();
+    let (third_output, third_success) = custom_tool_output_text_and_success(&req4, "call-3");
+    assert_ne!(
+        third_success,
+        Some(false),
+        "third js_repl call failed unexpectedly: {third_output}"
+    );
+    assert!(third_output.contains("42 undefined"));
 
     Ok(())
 }
