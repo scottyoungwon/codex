@@ -321,6 +321,150 @@ async fn js_repl_failed_cells_commit_initialized_bindings_only() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_do_not_commit_unreached_hoisted_bindings() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::JsRepl)
+            .expect("test config should allow feature update");
+    });
+    let test = builder.build(&server).await?;
+
+    let _second_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_custom_tool_call(
+                "call-1",
+                "js_repl",
+                "var early = 1, late = (() => { throw new Error(\"boom\"); })(); function fn() { return 1; }",
+            ),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let third_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-2"),
+            ev_custom_tool_call(
+                "call-2",
+                "js_repl",
+                "const late = 40; const fn = 1; console.log(early + late + fn);",
+            ),
+            ev_completed("resp-2"),
+        ]),
+    )
+    .await;
+    let fourth_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("msg-1", "done"),
+            ev_completed("resp-3"),
+        ]),
+    )
+    .await;
+
+    test.submit_turn("run js_repl through hoisted binding failure")
+        .await?;
+
+    let req2 = third_mock.single_request();
+    let (failed_output, failed_success) = custom_tool_output_text_and_success(&req2, "call-1");
+    assert_ne!(
+        failed_success,
+        Some(true),
+        "first js_repl call should fail: {failed_output}"
+    );
+    assert!(failed_output.contains("boom"));
+
+    let req3 = fourth_mock.single_request();
+    let (second_output, second_success) = custom_tool_output_text_and_success(&req3, "call-2");
+    assert_ne!(
+        second_success,
+        Some(false),
+        "second js_repl call failed unexpectedly: {second_output}"
+    );
+    assert!(second_output.contains("42"));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_commit_non_empty_loop_vars_but_skip_empty_loops() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::JsRepl)
+            .expect("test config should allow feature update");
+    });
+    let test = builder.build(&server).await?;
+
+    let _second_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_custom_tool_call(
+                "call-1",
+                "js_repl",
+                "for (var item of [2]) {} for (var emptyItem of []) {} throw new Error(\"boom\");",
+            ),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let third_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-2"),
+            ev_custom_tool_call(
+                "call-2",
+                "js_repl",
+                "let itemValue; try { itemValue = item; } catch (error) { itemValue = error.name; } let emptyValue; try { emptyValue = emptyItem; } catch (error) { emptyValue = error.name; } console.log(itemValue, emptyValue);",
+            ),
+            ev_completed("resp-2"),
+        ]),
+    )
+    .await;
+    let fourth_mock = responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("msg-1", "done"),
+            ev_completed("resp-3"),
+        ]),
+    )
+    .await;
+
+    test.submit_turn("run js_repl through failed loop bindings")
+        .await?;
+
+    let req2 = third_mock.single_request();
+    let (failed_output, failed_success) = custom_tool_output_text_and_success(&req2, "call-1");
+    assert_ne!(
+        failed_success,
+        Some(true),
+        "first js_repl call should fail: {failed_output}"
+    );
+    assert!(failed_output.contains("boom"));
+
+    let req3 = fourth_mock.single_request();
+    let (second_output, second_success) = custom_tool_output_text_and_success(&req3, "call-2");
+    assert_ne!(
+        second_success,
+        Some(false),
+        "second js_repl call failed unexpectedly: {second_output}"
+    );
+    assert!(second_output.contains("2 ReferenceError"));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn js_repl_can_invoke_builtin_tools() -> Result<()> {
     skip_if_no_network!(Ok(()));
 

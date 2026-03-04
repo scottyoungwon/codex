@@ -84,6 +84,7 @@ let previousModule = null;
 /** @type {Binding[]} */
 let previousBindings = [];
 let cellCounter = 0;
+let internalBindingCounter = 0;
 let activeExecId = null;
 let fatalExitScheduled = false;
 
@@ -349,17 +350,184 @@ function collectBindings(ast) {
   return Array.from(map.entries()).map(([name, kind]) => ({ name, kind }));
 }
 
+function collectPatternBindingNames(pattern) {
+  const map = new Map();
+  collectPatternNames(pattern, "binding", map);
+  return Array.from(map.keys());
+}
+
+function nextInternalBindingName(occupiedNames) {
+  while (true) {
+    const name = `__codex_internal_commit_${internalBindingCounter++}`;
+    if (!occupiedNames.has(name)) {
+      occupiedNames.add(name);
+      return name;
+    }
+  }
+}
+
+function buildMarkCommittedExpression(names) {
+  const serializedNames = names.map((name) => JSON.stringify(name)).join(", ");
+  return `(globalThis.__codexInternalMarkCommittedBindings(${serializedNames}), undefined)`;
+}
+
+function instrumentVariableDeclarationSource(code, declaration, occupiedNames) {
+  if (!declaration.declarations?.length) {
+    return code.slice(declaration.start, declaration.end);
+  }
+
+  const prefix = code.slice(declaration.start, declaration.declarations[0].start);
+  const suffix = code.slice(
+    declaration.declarations[declaration.declarations.length - 1].end,
+    declaration.end,
+  );
+  const parts = [];
+
+  for (const decl of declaration.declarations) {
+    parts.push(code.slice(decl.start, decl.end));
+
+    const names = collectPatternBindingNames(decl.id);
+    if (names.length > 0) {
+      const helperName = nextInternalBindingName(occupiedNames);
+      parts.push(`${helperName} = ${buildMarkCommittedExpression(names)}`);
+    }
+  }
+
+  return `${prefix}${parts.join(", ")}${suffix}`;
+}
+
+function instrumentLoopBody(code, body, names, guardName) {
+  const marker = `if (${guardName}) { ${guardName} = false; globalThis.__codexInternalMarkCommittedBindings(${names
+    .map((name) => JSON.stringify(name))
+    .join(", ")}); }`;
+  const bodyCode = code.slice(body.start, body.end);
+
+  if (body.type === "BlockStatement") {
+    return `{ ${marker}${bodyCode.slice(1)}`;
+  }
+
+  return `{ ${marker} ${bodyCode} }`;
+}
+
+function instrumentCurrentBindings(code, ast, currentBindings, priorBindings) {
+  if (currentBindings.length === 0) {
+    return code;
+  }
+
+  const occupiedNames = new Set([
+    ...priorBindings.map((binding) => binding.name),
+    ...currentBindings.map((binding) => binding.name),
+  ]);
+  const replacements = [];
+
+  for (const stmt of ast.body ?? []) {
+    if (stmt.type === "VariableDeclaration") {
+      replacements.push({
+        start: stmt.start,
+        end: stmt.end,
+        text: instrumentVariableDeclarationSource(code, stmt, occupiedNames),
+      });
+      continue;
+    }
+
+    if (stmt.type === "FunctionDeclaration" && stmt.id) {
+      replacements.push({
+        start: stmt.start,
+        end: stmt.end,
+        text: `${code.slice(stmt.start, stmt.end)}\n;globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(stmt.id.name)});`,
+      });
+      continue;
+    }
+
+    if (stmt.type === "ClassDeclaration" && stmt.id) {
+      replacements.push({
+        start: stmt.start,
+        end: stmt.end,
+        text: `${code.slice(stmt.start, stmt.end)}\n;globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(stmt.id.name)});`,
+      });
+      continue;
+    }
+
+    if (
+      stmt.type === "ForStatement" &&
+      stmt.init &&
+      stmt.init.type === "VariableDeclaration" &&
+      stmt.init.kind === "var"
+    ) {
+      replacements.push({
+        start: stmt.start,
+        end: stmt.end,
+        text: `${code.slice(stmt.start, stmt.init.start)}${instrumentVariableDeclarationSource(
+          code,
+          stmt.init,
+          occupiedNames,
+        )}${code.slice(stmt.init.end, stmt.end)}`,
+      });
+      continue;
+    }
+
+    if (
+      (stmt.type === "ForInStatement" || stmt.type === "ForOfStatement") &&
+      stmt.left &&
+      stmt.left.type === "VariableDeclaration" &&
+      stmt.left.kind === "var"
+    ) {
+      const names = stmt.left.declarations.flatMap((decl) =>
+        collectPatternBindingNames(decl.id),
+      );
+      if (names.length > 0) {
+        const guardName = nextInternalBindingName(occupiedNames);
+        replacements.push({
+          start: stmt.start,
+          end: stmt.end,
+          // Mark top-level `for...in` / `for...of` vars on the first body
+          // execution instead of every iteration. This keeps hot loops cheap
+          // after the first pass while still preserving vars for the common
+          // case where the loop actually ran before a later throw.
+          //
+          // The tradeoff is that `for (var x of []) {}` in a failed cell will
+          // not carry `x` forward as `undefined`, because the body never runs
+          // and the one-time marker never fires. We accept that edge case:
+          // `var` is redeclarable, and the only lost state is an unassigned
+          // `undefined` from an empty top-level loop in a cell that later
+          // fails.
+          text: `let ${guardName} = true;\n${code.slice(
+            stmt.start,
+            stmt.body.start,
+          )}${instrumentLoopBody(code, stmt.body, names, guardName)}`,
+        });
+      }
+    }
+  }
+
+  let instrumentedCode = code;
+  for (const replacement of replacements.sort((a, b) => b.start - a.start)) {
+    instrumentedCode =
+      instrumentedCode.slice(0, replacement.start) +
+      replacement.text +
+      instrumentedCode.slice(replacement.end);
+  }
+
+  return instrumentedCode;
+}
+
 async function buildModuleSource(code) {
   const meriyah = await meriyahPromise;
   const ast = meriyah.parseModule(code, {
     next: true,
     module: true,
-    ranges: false,
+    ranges: true,
     loc: false,
     disableWebCompat: true,
   });
   const currentBindings = collectBindings(ast);
   const priorBindings = previousModule ? previousBindings : [];
+  const instrumentedCode = instrumentCurrentBindings(
+    code,
+    ast,
+    currentBindings,
+    priorBindings,
+  );
 
   let prelude = "";
   if (previousModule && priorBindings.length) {
@@ -392,26 +560,36 @@ async function buildModuleSource(code) {
     name,
     kind,
   }));
-  return { source: `${prelude}${code}${exportStmt}`, nextBindings };
+  return {
+    source: `${prelude}${instrumentedCode}${exportStmt}`,
+    currentBindings,
+    nextBindings,
+    priorBindings,
+  };
 }
 
-// A failed ESM cell may still have exports for bindings whose initializers ran
-// before the throw. Probe each export through the module namespace and carry
-// forward only the names that are actually readable so later cells see the
-// successfully initialized subset without reviving uninitialized bindings.
-function collectCommittedBindings(module, nextBindings) {
-  if (!module) {
-    return [];
+// Failed cells keep prior bindings, but only commit current-cell declarations
+// whose execution marker actually ran. This avoids "ghost" bindings from
+// hoisting, where `var`/`function` exports can be readable even if execution
+// never reached their source location.
+function collectCommittedBindings(
+  priorBindings,
+  currentBindings,
+  committedCurrentBindingNames,
+) {
+  const mergedBindings = new Map();
+
+  for (const binding of priorBindings) {
+    mergedBindings.set(binding.name, binding.kind);
   }
 
-  return nextBindings.filter((binding) => {
-    try {
-      void module.namespace[binding.name];
-      return true;
-    } catch {
-      return false;
+  for (const binding of currentBindings) {
+    if (committedCurrentBindingNames.has(binding.name)) {
+      mergedBindings.set(binding.name, binding.kind);
     }
-  });
+  }
+
+  return Array.from(mergedBindings, ([name, kind]) => ({ name, kind }));
 }
 
 function send(message) {
@@ -828,17 +1006,29 @@ async function handleExec(message) {
 
   let module = null;
   /** @type {Binding[]} */
+  let currentBindings = [];
+  /** @type {Binding[]} */
   let nextBindings = [];
+  /** @type {Binding[]} */
+  let priorBindings = previousBindings;
+  const committedCurrentBindingNames = new Set();
 
   try {
     const code = typeof message.code === "string" ? message.code : "";
     const builtSource = await buildModuleSource(code);
     const source = builtSource.source;
+    currentBindings = builtSource.currentBindings;
     nextBindings = builtSource.nextBindings;
+    priorBindings = builtSource.priorBindings;
     let output = "";
 
     context.codex = { tmpDir, tool, emitImage };
     context.tmpDir = tmpDir;
+    context.__codexInternalMarkCommittedBindings = (...names) => {
+      for (const name of names) {
+        committedCurrentBindingNames.add(name);
+      }
+    };
 
     await withCapturedConsole(context, async (logs) => {
       module = new SourceTextModule(source, {
@@ -890,7 +1080,7 @@ async function handleExec(message) {
     });
 
     previousModule = module;
-    previousBindings = collectCommittedBindings(module, nextBindings);
+    previousBindings = nextBindings;
 
     send({
       type: "exec_result",
@@ -900,7 +1090,11 @@ async function handleExec(message) {
       error: null,
     });
   } catch (error) {
-    const committedBindings = collectCommittedBindings(module, nextBindings);
+    const committedBindings = collectCommittedBindings(
+      priorBindings,
+      currentBindings,
+      committedCurrentBindingNames,
+    );
     if (module && committedBindings.length > 0) {
       previousModule = module;
       previousBindings = committedBindings;
@@ -913,6 +1107,7 @@ async function handleExec(message) {
       error: error && error.message ? error.message : String(error),
     });
   } finally {
+    delete context.__codexInternalMarkCommittedBindings;
     if (activeExecId === message.id) {
       activeExecId = null;
     }
