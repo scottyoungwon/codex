@@ -1862,7 +1862,7 @@ impl Config {
             .or(config_profile.model_provider)
             .or(cfg.model_provider)
             .unwrap_or_else(|| "openai".to_string());
-        let model_provider = model_providers
+        let mut model_provider = model_providers
             .get(&model_provider_id)
             .ok_or_else(|| {
                 let message = if model_provider_id == LEGACY_OLLAMA_CHAT_PROVIDER_ID {
@@ -1873,6 +1873,19 @@ impl Config {
                 std::io::Error::new(std::io::ErrorKind::NotFound, message)
             })?
             .clone();
+
+        // Wire chatgpt_base_url from config to the provider so that
+        // to_api_provider() can route ChatGPT-auth model API calls through a
+        // user-configured proxy (e.g. localhost:3456) instead of the hardcoded
+        // chatgpt.com endpoint.
+        if let Some(url) = config_profile
+            .chatgpt_base_url
+            .as_deref()
+            .or(cfg.chatgpt_base_url.as_deref())
+        {
+            model_provider.chatgpt_model_base_url =
+                Some(format!("{}/codex", url.trim_end_matches('/')));
+        }
 
         let shell_environment_policy = cfg.shell_environment_policy.into();
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
@@ -5128,6 +5141,7 @@ model_verbosity = "high"
             stream_idle_timeout_ms: Some(300_000),
             requires_openai_auth: false,
             supports_websockets: false,
+            chatgpt_model_base_url: None,
         };
         let model_provider_map = {
             let mut model_provider_map = built_in_model_providers();

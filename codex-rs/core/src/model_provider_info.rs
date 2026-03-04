@@ -111,6 +111,14 @@ pub struct ModelProviderInfo {
     /// Whether this provider supports the Responses API WebSocket transport.
     #[serde(default)]
     pub supports_websockets: bool,
+
+    /// Override for the ChatGPT model API base URL. When set and auth_mode is
+    /// ChatGPT, this replaces the hardcoded `chatgpt.com/backend-api/codex`
+    /// default — enabling proxy configurations via `chatgpt_base_url` in
+    /// config.toml. Populated during config resolution, not from TOML directly.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub chatgpt_model_base_url: Option<String>,
 }
 
 impl ModelProviderInfo {
@@ -146,7 +154,9 @@ impl ModelProviderInfo {
         auth_mode: Option<AuthMode>,
     ) -> crate::error::Result<ApiProvider> {
         let default_base_url = if matches!(auth_mode, Some(AuthMode::Chatgpt)) {
-            "https://chatgpt.com/backend-api/codex"
+            self.chatgpt_model_base_url
+                .as_deref()
+                .unwrap_or("https://chatgpt.com/backend-api/codex")
         } else {
             "https://api.openai.com/v1"
         };
@@ -253,6 +263,7 @@ impl ModelProviderInfo {
             stream_idle_timeout_ms: None,
             requires_openai_auth: true,
             supports_websockets: true,
+            chatgpt_model_base_url: None,
         }
     }
 
@@ -326,6 +337,7 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
         stream_idle_timeout_ms: None,
         requires_openai_auth: false,
         supports_websockets: false,
+        chatgpt_model_base_url: None,
     }
 }
 
@@ -355,6 +367,7 @@ base_url = "http://localhost:11434/v1"
             stream_idle_timeout_ms: None,
             requires_openai_auth: false,
             supports_websockets: false,
+            chatgpt_model_base_url: None,
         };
 
         let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();
@@ -386,6 +399,7 @@ query_params = { api-version = "2025-04-01-preview" }
             stream_idle_timeout_ms: None,
             requires_openai_auth: false,
             supports_websockets: false,
+            chatgpt_model_base_url: None,
         };
 
         let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();
@@ -420,6 +434,7 @@ env_http_headers = { "X-Example-Env-Header" = "EXAMPLE_ENV_VAR" }
             stream_idle_timeout_ms: None,
             requires_openai_auth: false,
             supports_websockets: false,
+            chatgpt_model_base_url: None,
         };
 
         let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();
