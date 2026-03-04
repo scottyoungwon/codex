@@ -37,7 +37,6 @@ use codex_shell_escalation::EscalationPermissions;
 use codex_shell_escalation::EscalationPolicy;
 use codex_shell_escalation::ExecParams;
 use codex_shell_escalation::ExecResult;
-use codex_shell_escalation::Permissions as EscalatedPermissions;
 use codex_shell_escalation::PreparedExec;
 use codex_shell_escalation::ShellCommandExecutor;
 use codex_shell_escalation::Stopwatch;
@@ -203,23 +202,16 @@ impl CoreShellActionProvider {
 
     fn shell_request_escalation_execution(
         sandbox_permissions: SandboxPermissions,
-        sandbox_policy: &SandboxPolicy,
         additional_permissions: Option<&PermissionProfile>,
-        macos_seatbelt_profile_extensions: Option<&MacOsSeatbeltProfileExtensions>,
     ) -> EscalationExecution {
         match sandbox_permissions {
             SandboxPermissions::UseDefault => EscalationExecution::TurnDefault,
             SandboxPermissions::RequireEscalated => EscalationExecution::Unsandboxed,
             SandboxPermissions::WithAdditionalPermissions => additional_permissions
-                .map(|_| {
-                    // Shell request additional permissions were already normalized and
-                    // merged into the first-attempt sandbox policy.
-                    EscalationExecution::Permissions(EscalationPermissions::Permissions(
-                        EscalatedPermissions {
-                            sandbox_policy: sandbox_policy.clone(),
-                            macos_seatbelt_profile_extensions: macos_seatbelt_profile_extensions
-                                .cloned(),
-                        },
+                .cloned()
+                .map(|permission_profile| {
+                    EscalationExecution::Permissions(EscalationPermissions::PermissionProfile(
+                        permission_profile,
                     ))
                 })
                 .unwrap_or(EscalationExecution::TurnDefault),
@@ -518,13 +510,7 @@ impl EscalationPolicy for CoreShellActionProvider {
             DecisionSource::PrefixRule => EscalationExecution::Unsandboxed,
             DecisionSource::UnmatchedCommandFallback => Self::shell_request_escalation_execution(
                 self.sandbox_permissions,
-                &self.sandbox_policy,
                 self.prompt_permissions.as_ref(),
-                self.turn
-                    .config
-                    .permissions
-                    .macos_seatbelt_profile_extensions
-                    .as_ref(),
             ),
             DecisionSource::SkillScript { .. } => unreachable!("handled above"),
         };

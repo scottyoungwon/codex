@@ -15,7 +15,6 @@ use crate::config::Permissions;
 use crate::config::types::ShellEnvironmentPolicy;
 use crate::exec::SandboxType;
 use crate::protocol::AskForApproval;
-use crate::protocol::ReadOnlyAccess;
 use crate::protocol::SandboxPolicy;
 use crate::sandboxing::SandboxPermissions;
 #[cfg(target_os = "macos")]
@@ -35,6 +34,7 @@ use codex_protocol::protocol::SkillScope;
 use codex_shell_escalation::EscalationExecution;
 use codex_shell_escalation::EscalationPermissions;
 use codex_shell_escalation::ExecResult;
+#[cfg(target_os = "macos")]
 use codex_shell_escalation::Permissions as EscalatedPermissions;
 #[cfg(target_os = "macos")]
 use codex_shell_escalation::ShellCommandExecutor;
@@ -212,48 +212,56 @@ fn shell_request_escalation_execution_is_explicit() {
         }),
         ..Default::default()
     };
-    let sandbox_policy = SandboxPolicy::WorkspaceWrite {
-        writable_roots: vec![AbsolutePathBuf::from_absolute_path("/tmp/original/output").unwrap()],
-        read_only_access: ReadOnlyAccess::FullAccess,
-        network_access: false,
-        exclude_tmpdir_env_var: false,
-        exclude_slash_tmp: false,
-    };
-    let macos_seatbelt_profile_extensions = MacOsSeatbeltProfileExtensions {
-        macos_preferences: MacOsPreferencesPermission::ReadWrite,
-        ..Default::default()
-    };
 
     assert_eq!(
         CoreShellActionProvider::shell_request_escalation_execution(
             crate::sandboxing::SandboxPermissions::UseDefault,
-            &sandbox_policy,
             None,
-            Some(&macos_seatbelt_profile_extensions),
         ),
         EscalationExecution::TurnDefault,
     );
     assert_eq!(
         CoreShellActionProvider::shell_request_escalation_execution(
             crate::sandboxing::SandboxPermissions::RequireEscalated,
-            &sandbox_policy,
             None,
-            Some(&macos_seatbelt_profile_extensions),
         ),
         EscalationExecution::Unsandboxed,
     );
     assert_eq!(
         CoreShellActionProvider::shell_request_escalation_execution(
             crate::sandboxing::SandboxPermissions::WithAdditionalPermissions,
-            &sandbox_policy,
             Some(&requested_permissions),
-            Some(&macos_seatbelt_profile_extensions),
         ),
-        EscalationExecution::Permissions(EscalationPermissions::Permissions(
-            EscalatedPermissions {
-                sandbox_policy,
-                macos_seatbelt_profile_extensions: Some(macos_seatbelt_profile_extensions),
-            },
+        EscalationExecution::Permissions(EscalationPermissions::PermissionProfile(
+            requested_permissions,
+        )),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shell_request_escalation_execution_preserves_macos_permission_profile() {
+    let requested_permissions = PermissionProfile {
+        macos: Some(codex_protocol::models::MacOsPermissions {
+            preferences: Some(codex_protocol::models::MacOsPreferencesValue::Mode(
+                "readwrite".to_string(),
+            )),
+            automations: Some(codex_protocol::models::MacOsAutomationValue::BundleIds(
+                vec!["com.apple.Notes".to_string()],
+            )),
+            accessibility: Some(true),
+            calendar: Some(true),
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        CoreShellActionProvider::shell_request_escalation_execution(
+            crate::sandboxing::SandboxPermissions::WithAdditionalPermissions,
+            Some(&requested_permissions),
+        ),
+        EscalationExecution::Permissions(EscalationPermissions::PermissionProfile(
+            requested_permissions,
         )),
     );
 }
