@@ -568,11 +568,31 @@ async function buildModuleSource(code) {
   };
 }
 
-// Failed cells keep prior bindings, but only commit current-cell declarations
-// whose execution marker actually ran. This avoids "ghost" bindings from
-// hoisting, where `var`/`function` exports can be readable even if execution
-// never reached their source location.
+function canReadCommittedBinding(module, binding) {
+  if (
+    !module ||
+    binding.kind === "var" ||
+    binding.kind === "function"
+  ) {
+    return false;
+  }
+
+  try {
+    void module.namespace[binding.name];
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Failed cells keep prior bindings. Hoisted `var` / `function` bindings commit
+// only when their execution marker ran so unreached declarations do not become
+// ghost bindings. Lexical bindings can additionally fall back to namespace
+// readability, which lets partially initialized destructuring patterns (for
+// example `const { a, b } = ...` where `b` throws) preserve names like `a`
+// whose initialization completed before the throw.
 function collectCommittedBindings(
+  module,
   priorBindings,
   currentBindings,
   committedCurrentBindingNames,
@@ -584,7 +604,10 @@ function collectCommittedBindings(
   }
 
   for (const binding of currentBindings) {
-    if (committedCurrentBindingNames.has(binding.name)) {
+    if (
+      committedCurrentBindingNames.has(binding.name) ||
+      canReadCommittedBinding(module, binding)
+    ) {
       mergedBindings.set(binding.name, binding.kind);
     }
   }
@@ -1011,6 +1034,7 @@ async function handleExec(message) {
   let nextBindings = [];
   /** @type {Binding[]} */
   let priorBindings = previousBindings;
+  let moduleLinked = false;
   const committedCurrentBindingNames = new Set();
 
   try {
@@ -1065,6 +1089,7 @@ async function handleExec(message) {
         const resolved = resolveSpecifier(specifier);
         return importResolved(resolved);
       });
+      moduleLinked = true;
 
       await module.evaluate();
       if (pendingBackgroundTasks.size > 0) {
@@ -1091,11 +1116,15 @@ async function handleExec(message) {
     });
   } catch (error) {
     const committedBindings = collectCommittedBindings(
+      moduleLinked ? module : null,
       priorBindings,
       currentBindings,
       committedCurrentBindingNames,
     );
-    if (module && committedBindings.length > 0) {
+    // Preserve the last successfully linked module across link-time failures.
+    // A module whose link step failed cannot safely back @prev because reading
+    // its namespace throws before evaluation ever begins.
+    if (module && moduleLinked && committedBindings.length > 0) {
       previousModule = module;
       previousBindings = committedBindings;
     }
