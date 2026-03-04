@@ -371,6 +371,11 @@ function buildMarkCommittedExpression(names) {
   return `(globalThis.__codexInternalMarkCommittedBindings(${serializedNames}), undefined)`;
 }
 
+function buildMarkStartedVarExpression(names) {
+  const serializedNames = names.map((name) => JSON.stringify(name)).join(", ");
+  return `(globalThis.__codexInternalMarkStartedVarBindings(${serializedNames}), undefined)`;
+}
+
 function buildMarkedIdentifierExpression(name) {
   return `(globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(name)}), ${name})`;
 }
@@ -400,9 +405,19 @@ function instrumentVariableDeclarationSource(code, declaration, occupiedNames) {
   const parts = [];
 
   for (const decl of declaration.declarations) {
+    const names = collectPatternBindingNames(decl.id);
+    if (declaration.kind === "var" && names.length > 0) {
+      const helperName = nextInternalBindingName(occupiedNames);
+      // Mark a `var` declarator as started before its initializer runs so
+      // failed cells can conservatively keep readable names from declarators
+      // that were already in progress. This is intentionally approximate for
+      // patterns: if a later step in `var { a, b } = ...` throws after `a`
+      // initialized, `b` may still carry forward as `undefined`.
+      parts.push(`${helperName} = ${buildMarkStartedVarExpression(names)}`);
+    }
+
     parts.push(code.slice(decl.start, decl.end));
 
-    const names = collectPatternBindingNames(decl.id);
     if (names.length > 0) {
       const helperName = nextInternalBindingName(occupiedNames);
       parts.push(`${helperName} = ${buildMarkCommittedExpression(names)}`);
@@ -438,21 +453,74 @@ function applyReplacements(code, replacements) {
   return instrumentedCode;
 }
 
-function collectHoistedFunctionDeclarationStarts(ast) {
+function collectHoistedDeclarationStarts(ast) {
   const functionDeclarationStarts = new Map();
+  const varDeclarationStarts = new Map();
+
+  const recordDeclarationStart = (map, name, start) => {
+    const existingStart = map.get(name);
+    if (existingStart === undefined || start < existingStart) {
+      map.set(name, start);
+    }
+  };
+
+  const recordVarDeclarationStarts = (declaration) => {
+    for (const name of collectPatternBindingNames(declaration.id)) {
+      recordDeclarationStart(varDeclarationStarts, name, declaration.start);
+    }
+  };
 
   for (const stmt of ast.body ?? []) {
     if (stmt.type === "FunctionDeclaration" && stmt.id) {
-      functionDeclarationStarts.set(stmt.id.name, stmt.start);
+      recordDeclarationStart(functionDeclarationStarts, stmt.id.name, stmt.start);
+      continue;
+    }
+
+    if (stmt.type === "VariableDeclaration" && stmt.kind === "var") {
+      for (const declaration of stmt.declarations ?? []) {
+        recordVarDeclarationStarts(declaration);
+      }
+      continue;
+    }
+
+    if (
+      stmt.type === "ForStatement" &&
+      stmt.init?.type === "VariableDeclaration" &&
+      stmt.init.kind === "var"
+    ) {
+      for (const declaration of stmt.init.declarations ?? []) {
+        recordVarDeclarationStarts(declaration);
+      }
+      continue;
+    }
+
+    if (
+      (stmt.type === "ForInStatement" || stmt.type === "ForOfStatement") &&
+      stmt.left?.type === "VariableDeclaration" &&
+      stmt.left.kind === "var"
+    ) {
+      for (const declaration of stmt.left.declarations ?? []) {
+        recordVarDeclarationStarts(declaration);
+      }
     }
   }
 
-  return functionDeclarationStarts;
+  return { functionDeclarationStarts, varDeclarationStarts };
 }
 
-function collectHoistedFunctionReferenceReplacements(code, ast) {
-  const functionDeclarationStarts = collectHoistedFunctionDeclarationStarts(ast);
-  if (functionDeclarationStarts.size === 0) {
+function collectHoistedBindingReferenceReplacements(
+  code,
+  ast,
+  {
+    collectReads = true,
+    collectWrites = true,
+    occupiedNames = null,
+    helperDeclarations = null,
+  } = {},
+) {
+  const { functionDeclarationStarts, varDeclarationStarts } =
+    collectHoistedDeclarationStarts(ast);
+  if (functionDeclarationStarts.size === 0 && varDeclarationStarts.size === 0) {
     return [];
   }
 
@@ -467,12 +535,12 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
     }
   };
 
-  const getFutureFunctionName = (identifier) => {
+  const getFutureBindingName = (identifier, declarationStarts) => {
     if (!identifier || identifier.type !== "Identifier") {
       return null;
     }
 
-    const declarationStart = functionDeclarationStarts.get(identifier.name);
+    const declarationStart = declarationStarts.get(identifier.name);
     if (
       declarationStart === undefined ||
       identifier.start >= declarationStart
@@ -483,16 +551,61 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
     return identifier.name;
   };
 
+  const getFutureFunctionName = (identifier) =>
+    getFutureBindingName(identifier, functionDeclarationStarts);
+  const getFutureWritableBindingName = (identifier) =>
+    getFutureBindingName(identifier, varDeclarationStarts) ??
+    getFutureFunctionName(identifier);
+
+  const collectFutureWritableBindingNamesFromTarget = (target) => {
+    if (!target) {
+      return [];
+    }
+
+    switch (target.type) {
+      case "Identifier": {
+        const bindingName = getFutureWritableBindingName(target);
+        return bindingName ? [bindingName] : [];
+      }
+      case "AssignmentPattern":
+        return collectFutureWritableBindingNamesFromTarget(target.left);
+      case "ArrayPattern":
+        return target.elements?.flatMap((element) =>
+          element?.type === "SpreadElement"
+            ? collectFutureWritableBindingNamesFromTarget(element.argument)
+            : collectFutureWritableBindingNamesFromTarget(element),
+        ) ?? [];
+      case "ObjectPattern":
+        return target.properties?.flatMap((property) => {
+          if (property.type === "Property") {
+            return collectFutureWritableBindingNamesFromTarget(property.value);
+          }
+
+          return collectFutureWritableBindingNamesFromTarget(property.argument);
+        }) ?? [];
+      case "RestElement":
+        return collectFutureWritableBindingNamesFromTarget(target.argument);
+      case "ParenthesizedExpression":
+        return collectFutureWritableBindingNamesFromTarget(target.expression);
+      default:
+        return [];
+    }
+  };
+
   const instrumentUpdateExpression = (node, identifier) => {
-    const functionName = getFutureFunctionName(identifier);
-    if (!functionName) {
+    if (!collectWrites) {
+      return false;
+    }
+
+    const bindingName = getFutureWritableBindingName(identifier);
+    if (!bindingName) {
       return false;
     }
 
     addReplacement(
       node.start,
       node.end,
-      `(globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(functionName)}), ${code.slice(
+      `(globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(bindingName)}), ${code.slice(
         node.start,
         node.end,
       )})`,
@@ -500,16 +613,49 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
     return true;
   };
 
-  const instrumentAssignmentExpression = (node, identifier) => {
-    const functionName = getFutureFunctionName(identifier);
-    if (!functionName) {
+  const instrumentAssignmentExpression = (node) => {
+    if (!collectWrites) {
       return false;
     }
 
+    const bindingNames = collectFutureWritableBindingNamesFromTarget(node.left);
+    if (bindingNames.length === 0) {
+      return false;
+    }
+
+    if (node.left.type === "Identifier") {
+      const preMarkFunctionRead =
+        node.operator !== "=" && getFutureFunctionName(node.left)
+          ? `globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(node.left.name)}), `
+          : "";
+      addReplacement(
+        node.start,
+        node.end,
+        `((${preMarkFunctionRead}${code.slice(node.start, node.end)}), ${buildMarkCommittedExpression(bindingNames)}, ${node.left.name})`,
+      );
+      return true;
+    }
+
+    if (node.operator !== "=") {
+      return false;
+    }
+
+    if (!occupiedNames || !helperDeclarations) {
+      throw new Error(
+        "collectHoistedBindingReferenceReplacements expected occupiedNames and helperDeclarations for assignment target rewriting",
+      );
+    }
+
+    const helperName = nextInternalBindingName(occupiedNames);
+    helperDeclarations.push(`let ${helperName};`);
     addReplacement(
       node.start,
       node.end,
-      `((${code.slice(node.start, node.end)}), globalThis.__codexInternalMarkCommittedBindings(${JSON.stringify(functionName)}), ${identifier.name})`,
+      // Preserve the RHS value while only marking target bindings after the
+      // destructuring assignment itself succeeds. This intentionally does not
+      // try to recover partial target writes from destructuring assignments
+      // that throw midway through binding.
+      `((${helperName} = ${code.slice(node.right.start, node.right.end)}), (${code.slice(node.left.start, node.left.end)} = ${helperName}), ${buildMarkCommittedExpression(bindingNames)}, ${helperName})`,
     );
     return true;
   };
@@ -621,6 +767,50 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
     }
   };
 
+  const visitPatternExpressions = (pattern) => {
+    if (!pattern) {
+      return;
+    }
+
+    switch (pattern.type) {
+      case "Identifier":
+        return;
+      case "AssignmentPattern":
+        visitPatternExpressions(pattern.left);
+        visitExpression(pattern.right);
+        return;
+      case "ArrayPattern":
+        for (const element of pattern.elements ?? []) {
+          if (element?.type === "SpreadElement") {
+            visitPatternExpressions(element.argument);
+          } else {
+            visitPatternExpressions(element);
+          }
+        }
+        return;
+      case "ObjectPattern":
+        for (const property of pattern.properties ?? []) {
+          if (property.type === "Property") {
+            if (property.computed) {
+              visitExpression(property.key);
+            }
+            visitPatternExpressions(property.value);
+          } else {
+            visitPatternExpressions(property.argument);
+          }
+        }
+        return;
+      case "RestElement":
+        visitPatternExpressions(pattern.argument);
+        return;
+      case "ParenthesizedExpression":
+        visitPatternExpressions(pattern.expression);
+        return;
+      default:
+        return;
+    }
+  };
+
   const visitExpression = (node) => {
     if (!node) {
       return;
@@ -628,6 +818,10 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
 
     switch (node.type) {
       case "Identifier": {
+        if (!collectReads) {
+          return;
+        }
+
         const functionName = getFutureFunctionName(node);
         if (functionName) {
           addReplacement(
@@ -660,7 +854,11 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
             continue;
           }
 
-          if (property.shorthand && property.value?.type === "Identifier") {
+          if (
+            collectReads &&
+            property.shorthand &&
+            property.value?.type === "Identifier"
+          ) {
             const functionName = getFutureFunctionName(property.value);
             if (functionName) {
               addReplacement(
@@ -718,14 +916,17 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
             visitExpression(argument);
           }
         }
-        {
+        if (collectReads) {
           const iife = unwrapImmediatelyInvokedFunction(node.callee);
           if (iife) {
             // Only treat directly invoked function expressions as executed.
             // This covers IIFEs without broadly marking arbitrary nested
             // callbacks, and it stays conservative around parameter defaults:
             // if a default might run before the body, only the definitely
-            // executed initializer expressions are traversed.
+            // executed initializer expressions are traversed. Nested
+            // destructuring defaults in parameter lists are intentionally not
+            // modeled here; keeping that exact would require a much more
+            // complete parameter-binding evaluator.
             visitExecutedIife(iife, node.arguments ?? []);
           }
         }
@@ -759,13 +960,10 @@ function collectHoistedFunctionReferenceReplacements(code, ast) {
         visitExpression(node.alternate);
         return;
       case "AssignmentExpression":
-        if (
-          node.left.type === "Identifier" &&
-          instrumentAssignmentExpression(node, node.left)
-        ) {
+        if (instrumentAssignmentExpression(node)) {
           return;
         }
-        visitExpression(node.left);
+        visitPatternExpressions(node.left);
         visitExpression(node.right);
         return;
       case "AssignmentPattern":
@@ -987,20 +1185,47 @@ async function buildModuleSource(code) {
     disableWebCompat: true,
   });
   const currentBindings = collectBindings(ast);
+  const priorBindings = previousModule ? previousBindings : [];
   const referenceInstrumentedCode = applyReplacements(
     code,
-    collectHoistedFunctionReferenceReplacements(code, ast),
+    collectHoistedBindingReferenceReplacements(code, ast, {
+      collectReads: true,
+      collectWrites: false,
+    }),
   );
-  const instrumentedAst = meriyah.parseModule(referenceInstrumentedCode, {
+  const referenceInstrumentedAst = meriyah.parseModule(referenceInstrumentedCode, {
     next: true,
     module: true,
     ranges: true,
     loc: false,
     disableWebCompat: true,
   });
-  const priorBindings = previousModule ? previousBindings : [];
-  const instrumentedCode = instrumentCurrentBindings(
+  const helperDeclarations = [];
+  const writeInstrumentedCode = applyReplacements(
     referenceInstrumentedCode,
+    collectHoistedBindingReferenceReplacements(
+      referenceInstrumentedCode,
+      referenceInstrumentedAst,
+      {
+        collectReads: false,
+        collectWrites: true,
+        occupiedNames: new Set([
+          ...priorBindings.map((binding) => binding.name),
+          ...currentBindings.map((binding) => binding.name),
+        ]),
+        helperDeclarations,
+      },
+    ),
+  );
+  const instrumentedAst = meriyah.parseModule(writeInstrumentedCode, {
+    next: true,
+    module: true,
+    ranges: true,
+    loc: false,
+    disableWebCompat: true,
+  });
+  const instrumentedCode = instrumentCurrentBindings(
+    writeInstrumentedCode,
     instrumentedAst,
     currentBindings,
     priorBindings,
@@ -1018,6 +1243,9 @@ async function buildModuleSource(code) {
       })
       .join("\n");
     prelude += "\n";
+  }
+  if (helperDeclarations.length > 0) {
+    prelude += `${helperDeclarations.join("\n")}\n`;
   }
 
   const mergedBindings = new Map();
@@ -1057,6 +1285,18 @@ function canReadCommittedBinding(module, binding) {
   return tryReadBindingValue(module, binding.name).ok;
 }
 
+function canReadStartedVarBinding(module, binding, startedVarBindingNames) {
+  if (
+    !module ||
+    binding.kind !== "var" ||
+    !startedVarBindingNames.has(binding.name)
+  ) {
+    return false;
+  }
+
+  return tryReadBindingValue(module, binding.name).ok;
+}
+
 function canInferCommittedFunctionBinding(
   module,
   binding,
@@ -1086,19 +1326,24 @@ function canInferCommittedFunctionBinding(
 
 // Failed cells keep prior bindings. Hoisted `var` / `function` bindings commit
 // conservatively so unreached declarations do not become ghost bindings in
-// later cells. For `var`, that means pre-declaration `undefined` reads and
-// empty top-level `for...in` / `for...of` loops are intentionally not carried
-// forward after a failure. Lexical bindings can additionally fall back to
-// namespace readability, which lets partially initialized destructuring
-// patterns (for example `const { a, b } = ...` where `b` throws) preserve names
-// like `a` whose initialization completed before the throw. Functions also get
-// one extra conservative fallback: if another already-committed binding captured
-// the same function object before the throw, keep the function binding too.
+// later cells. For `var`, successful pre-declaration writes are tracked with
+// explicit markers, and started declarators may keep readable names even if the
+// declarator later throws. That is intentionally approximate: partially
+// initialized `var` patterns can over-commit later names as `undefined`. Plain
+// pre-declaration `undefined` reads and empty top-level `for...in` / `for...of`
+// loops are still not carried forward after a failure. Lexical bindings can
+// additionally fall back to namespace readability, which lets partially
+// initialized destructuring patterns (for example `const { a, b } = ...` where
+// `b` throws) preserve names like `a` whose initialization completed before the
+// throw. Functions also get one extra conservative fallback: if another
+// already-committed binding captured the same function object before the throw,
+// keep the function binding too.
 function collectCommittedBindings(
   module,
   priorBindings,
   currentBindings,
   committedCurrentBindingNames,
+  startedVarBindingNames,
 ) {
   const mergedBindings = new Map();
   const committedCurrentBindings = [];
@@ -1110,7 +1355,8 @@ function collectCommittedBindings(
   for (const binding of currentBindings) {
     if (
       committedCurrentBindingNames.has(binding.name) ||
-      canReadCommittedBinding(module, binding)
+      canReadCommittedBinding(module, binding) ||
+      canReadStartedVarBinding(module, binding, startedVarBindingNames)
     ) {
       mergedBindings.set(binding.name, binding.kind);
       committedCurrentBindings.push(binding);
@@ -1555,6 +1801,7 @@ async function handleExec(message) {
   let priorBindings = previousBindings;
   let moduleLinked = false;
   const committedCurrentBindingNames = new Set();
+  const startedVarBindingNames = new Set();
 
   try {
     const code = typeof message.code === "string" ? message.code : "";
@@ -1570,6 +1817,11 @@ async function handleExec(message) {
     context.__codexInternalMarkCommittedBindings = (...names) => {
       for (const name of names) {
         committedCurrentBindingNames.add(name);
+      }
+    };
+    context.__codexInternalMarkStartedVarBindings = (...names) => {
+      for (const name of names) {
+        startedVarBindingNames.add(name);
       }
     };
 
@@ -1639,6 +1891,7 @@ async function handleExec(message) {
       priorBindings,
       currentBindings,
       committedCurrentBindingNames,
+      startedVarBindingNames,
     );
     // Preserve the last successfully linked module across link-time failures.
     // A module whose link step failed cannot safely back @prev because reading
@@ -1656,6 +1909,7 @@ async function handleExec(message) {
     });
   } finally {
     delete context.__codexInternalMarkCommittedBindings;
+    delete context.__codexInternalMarkStartedVarBindings;
     if (activeExecId === message.id) {
       activeExecId = null;
     }

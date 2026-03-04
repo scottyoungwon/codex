@@ -370,6 +370,55 @@ async fn js_repl_failed_cells_preserve_aliased_hoisted_functions() -> Result<()>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_preserve_hoisted_functions_read_on_assignment_rhs() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mocks = run_js_repl_sequence(
+        &server,
+        "run js_repl through hoisted function assignment rhs",
+        &[
+            (
+                "call-1",
+                "x = foo(); throw new Error(\"boom\"); var x; function foo() { return 1; }",
+            ),
+            ("call-2", "console.log(x, typeof foo);"),
+        ],
+    )
+    .await?;
+
+    assert_js_repl_err(&mocks[0].single_request(), "call-1", "boom");
+    assert_js_repl_ok(&mocks[1].single_request(), "call-2", "1 function");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_preserve_hoisted_functions_read_during_compound_assignments()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mocks = run_js_repl_sequence(
+        &server,
+        "run js_repl through hoisted function compound assignment",
+        &[
+            (
+                "call-1",
+                "foo += (() => { throw new Error(\"boom\"); })(); function foo() {}",
+            ),
+            ("call-2", "console.log(typeof foo);"),
+        ],
+    )
+    .await?;
+
+    assert_js_repl_err(&mocks[0].single_request(), "call-1", "boom");
+    assert_js_repl_ok(&mocks[1].single_request(), "call-2", "function");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn js_repl_failed_cells_preserve_hoisted_functions_used_in_iifes() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -459,7 +508,7 @@ async fn js_repl_failed_cells_do_not_commit_unreached_hoisted_bindings() -> Resu
         &[
             (
                 "call-1",
-                "var early = 1, late = (() => { throw new Error(\"boom\"); })(); function fn() { return 1; }",
+                "var early = 1; throw new Error(\"boom\"); var late = 2; function fn() { return 1; }",
             ),
             (
                 "call-2",
@@ -471,6 +520,80 @@ async fn js_repl_failed_cells_do_not_commit_unreached_hoisted_bindings() -> Resu
 
     assert_js_repl_err(&mocks[0].single_request(), "call-1", "boom");
     assert_js_repl_ok(&mocks[1].single_request(), "call-2", "42");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_preserve_pre_declaration_var_writes() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mocks = run_js_repl_sequence(
+        &server,
+        "run js_repl through pre-declaration var writes",
+        &[
+            (
+                "call-1",
+                "x = 5; y = 1; y += 2; z = 1; z++; throw new Error(\"boom\"); var x, y, z;",
+            ),
+            ("call-2", "console.log(x, y, z);"),
+        ],
+    )
+    .await?;
+
+    assert_js_repl_err(&mocks[0].single_request(), "call-1", "boom");
+    assert_js_repl_ok(&mocks[1].single_request(), "call-2", "5 3 2");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_preserve_pre_declaration_destructuring_assignment_writes()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mocks = run_js_repl_sequence(
+        &server,
+        "run js_repl through pre-declaration destructuring writes",
+        &[
+            (
+                "call-1",
+                "({ x, y } = { x: 1, y: 2 }); throw new Error(\"boom\"); var x, y;",
+            ),
+            ("call-2", "console.log(x, y);"),
+        ],
+    )
+    .await?;
+
+    assert_js_repl_err(&mocks[0].single_request(), "call-1", "boom");
+    assert_js_repl_ok(&mocks[1].single_request(), "call-2", "1 2");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn js_repl_failed_cells_conservatively_preserve_started_var_destructuring_bindings()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let mocks = run_js_repl_sequence(
+        &server,
+        "run js_repl through failed var destructuring",
+        &[
+            (
+                "call-1",
+                "var { a, b } = { a: 1, get b() { throw new Error(\"boom\"); } };",
+            ),
+            ("call-2", "console.log(a, b);"),
+        ],
+    )
+    .await?;
+
+    assert_js_repl_err(&mocks[0].single_request(), "call-1", "boom");
+    assert_js_repl_ok(&mocks[1].single_request(), "call-2", "1 undefined");
 
     Ok(())
 }
